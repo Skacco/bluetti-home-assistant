@@ -406,7 +406,11 @@ class DeviceReaderV2:
         # Late fragments of a response we already finished, or notifies that
         # arrive after a timeout.
         if self.notify_future is None or self.notify_future.done():
-            _LOGGER.warning(
+            # With no command pending this is usually the answer to the serial
+            # number read sent during the handshake, arriving after the link is
+            # already up: harmless, so only log it at debug level.
+            _LOGGER.log(
+                logging.WARNING if self.current_command is not None else logging.DEBUG,
                 "Ignoring late BLE notification (%d bytes) for %s",
                 len(data),
                 getattr(self.current_command, "fn_code", self.current_command),
