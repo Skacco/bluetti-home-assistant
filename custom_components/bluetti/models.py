@@ -350,20 +350,46 @@ class BluettiDevice:
         reports the key as not valid, or after several failed reads in a row,
         fetch the key again and use it on the next connection. At most once
         every 10 minutes.
+
+        A device on Wi-Fi may receive the new key from the cloud later than we
+        do (seen: about 2 hours), and refuses the new key until then. So after
+        a key change, keep the previous key for a while and alternate between
+        the two on failed reads, until one of them works.
         """
         if self.device_reader is None:
             return
         if data is not None:
             self._ble_fail_count = 0
+            pair = getattr(self, "_ble_key_pair", None)
+            if pair and self.device_reader.oak_device.server_key == pair[1]:
+                # the new key works: the previous one is no longer needed
+                self._ble_key_pair = None
             return
         self._ble_fail_count = getattr(self, "_ble_fail_count", 0) + 1
+        now_time = time.time()
+
+        await self._refresh_ble_key(now_time)
+
+        # Alternate between the previous and the new key while the device may
+        # still be using the previous one.
+        pair = getattr(self, "_ble_key_pair", None)
+        if pair and now_time - getattr(self, "_ble_key_pair_time", 0.0) < 6 * 3600:
+            current = self.device_reader.oak_device.server_key
+            other = pair[0] if current == pair[1] else pair[1]
+            self.device_reader.oak_device.server_key = other
+            __LOGGER__.warning("Device %s BLE read failing, trying the %s BLE key on the next connection",
+                               self.sn, "previous" if other == pair[0] else "new")
+        elif pair:
+            self._ble_key_pair = None
+            self.device_reader.oak_device.server_key = self.server_key
+
+    async def _refresh_ble_key(self, now_time):
         try:
             key_ok = await self.device_reader.is_device_key_ok()
         except Exception:
             key_ok = None
         if key_ok != 0 and self._ble_fail_count < 3:
             return
-        now_time = time.time()
         if now_time - getattr(self, "_ble_key_refresh_time", 0.0) < 600:
             return
         self._ble_key_refresh_time = now_time
@@ -383,8 +409,12 @@ class BluettiDevice:
         if new_key == self.server_key:
             __LOGGER__.info("BLE key of %s unchanged", self.sn)
             return
+        old_key = self.server_key
         self.server_key = new_key
         self.device_reader.oak_device.server_key = new_key
+        if old_key:
+            self._ble_key_pair = (old_key, new_key)
+            self._ble_key_pair_time = now_time
         __LOGGER__.warning("Device %s got a new BLE key, used from the next connection", self.sn)
 
         entry = self._entry
