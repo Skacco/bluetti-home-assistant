@@ -27,7 +27,7 @@ import voluptuous as vol
 
 from.ble.utils.device_builder import is_device_support
 from .api.product_client import ProductClient
-from .const import DOMAIN, INTEGRATION_NAME,EVENT_TOKEN_EXPIRED,NOTIFY_ID_TOKEN_EXPIRED,AppPath,ControlMode
+from .const import DOMAIN, DOWNDIR, INTEGRATION_NAME,EVENT_TOKEN_EXPIRED,NOTIFY_ID_TOKEN_EXPIRED,AppPath,ControlMode
 
 __LOGGER__ = logging.getLogger(__name__)
 
@@ -427,6 +427,12 @@ class OAuth2FlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, doma
         self.entry = self.hass.config_entries.async_get_entry(self.context["entry_id"])
         if not self.entry:
             return self.async_abort(reason="reconfigure_failed")
+
+        # The proto file is kept across reloads; a reconfigure is the deliberate
+        # way to download it again (e.g. after a firmware update).
+        from .models import BluettiData
+        base_dir = os.path.join(self.hass.config.config_dir, f"custom_components/{DOMAIN}/{DOWNDIR}")
+        await self.hass.async_add_executor_job(BluettiData.remove_download_file_task, None, base_dir)
 
         return await self.async_step_user()
 

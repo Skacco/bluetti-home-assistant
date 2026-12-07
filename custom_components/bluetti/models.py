@@ -19,6 +19,13 @@ from .ble.devices.base_device.fn_const import PROTO_FN_CODE,DEVICE_PROTO_VER
 
 WRITE_UUID = "0000ff02-0000-1000-8000-00805f9b34fb"
 
+# Seconds to wait for the cloud when fetching the BLE key.
+BLE_KEY_FETCH_TIMEOUT = 15
+
+# Last automatic reload per device serial after a BLE key failure; kept at
+# module level so that it survives the reload itself.
+_BLE_KEY_RELOAD_TIMES: dict[str, float] = {}
+
 __LOGGER__ = logging.getLogger(__name__)
 
 manufacturer = "Bluetti"
@@ -341,96 +348,98 @@ class BluettiDevice:
         return self._schedule_state
 
     async def check_ble_server_key(self,data):
-        """Fetch a new BLE key from the cloud when the current one has expired.
+        """Recover from an expired BLE key.
 
         The key expires ("device key have out of date") and the device then
         refuses every connection. Previously the key was only cleared, and only
         while connected (which an expired key prevents), and a manual reload was
-        needed to fetch a new one. Now: after a failed read, if the BLE lib
-        reports the key as not valid, or after several failed reads in a row,
-        fetch the key again and use it on the next connection. At most once
-        every 10 minutes.
+        needed to fetch a new one. Now, after a failed read that the BLE lib
+        reports as a key problem:
 
-        A device on Wi-Fi may receive the new key from the cloud later than we
-        do (seen: about 2 hours), and refuses the new key until then. So after
-        a key change, keep the previous key for a while and alternate between
-        the two on failed reads, until one of them works.
+        1. fetch the key again from the cloud (at most once every 10 minutes)
+           and use it from the next connection;
+        2. if the lib still reports the key as not valid after 3 more failed
+           reads, reload the entry (at most once every 30 minutes). The reload
+           restarts the BLE lib, which is what cleared this state in practice.
         """
         if self.device_reader is None:
             return
         if data is not None:
-            self._ble_fail_count = 0
-            pair = getattr(self, "_ble_key_pair", None)
-            if pair and self.device_reader.oak_device.server_key == pair[1]:
-                # the new key works: the previous one is no longer needed
-                self._ble_key_pair = None
+            self._ble_fails_since_refresh = None
             return
-        self._ble_fail_count = getattr(self, "_ble_fail_count", 0) + 1
-        now_time = time.time()
-
-        await self._refresh_ble_key(now_time)
-
-        # Alternate between the previous and the new key while the device may
-        # still be using the previous one.
-        pair = getattr(self, "_ble_key_pair", None)
-        if pair and now_time - getattr(self, "_ble_key_pair_time", 0.0) < 6 * 3600:
-            current = self.device_reader.oak_device.server_key
-            other = pair[0] if current == pair[1] else pair[1]
-            self.device_reader.oak_device.server_key = other
-            __LOGGER__.warning("Device %s BLE read failing, trying the %s BLE key on the next connection",
-                               self.sn, "previous" if other == pair[0] else "new")
-        elif pair:
-            self._ble_key_pair = None
-            self.device_reader.oak_device.server_key = self.server_key
-
-    async def _refresh_ble_key(self, now_time):
         try:
             key_ok = await self.device_reader.is_device_key_ok()
         except Exception:
             key_ok = None
-        if key_ok != 0 and self._ble_fail_count < 3:
+        if key_ok != 0:
             return
+
+        now_time = time.time()
+        fails_since_refresh = getattr(self, "_ble_fails_since_refresh", None)
+        if fails_since_refresh is not None:
+            self._ble_fails_since_refresh = fails_since_refresh + 1
+            if self._ble_fails_since_refresh >= 3:
+                self._reload_after_ble_key_failure(now_time)
+            return
+
         if now_time - getattr(self, "_ble_key_refresh_time", 0.0) < 600:
             return
         self._ble_key_refresh_time = now_time
+        if await self._refresh_ble_key(now_time):
+            self._ble_fails_since_refresh = 0
+
+    async def _refresh_ble_key(self, now_time) -> bool:
+        """Fetch the BLE key from the cloud; True when a new key is in use."""
         api_client = getattr(self, "_api_client", None)
         if api_client is None:
-            return
-        __LOGGER__.warning("Device %s BLE read failing (key ok: %s, failures: %d), fetching the BLE key again",
-                           self.sn, key_ok, self._ble_fail_count)
+            return False
+        __LOGGER__.warning("Device %s BLE key reported as not valid, fetching it again", self.sn)
         try:
-            resp = await api_client.get_decrypt_info(self.sn)
+            async with asyncio.timeout(BLE_KEY_FETCH_TIMEOUT):
+                resp = await api_client.get_decrypt_info(self.sn)
             new_key = resp.data.encryptKey
         except Exception as err:
             __LOGGER__.warning("Could not refresh the BLE key of %s: %s", self.sn, err)
-            return
-        if not new_key:
-            return
-        if new_key == self.server_key:
+            return False
+        # Local diagnostic: short fingerprint of the key (never the key itself)
+        import hashlib
+        _fp = lambda k: hashlib.sha256(k.encode()).hexdigest()[:8] if k else "none"
+        __LOGGER__.warning("[diag] %s BLE key from cloud: %s (current: %s)",
+                           self.sn, _fp(new_key), _fp(self.server_key))
+        if not new_key or new_key == self.server_key:
             __LOGGER__.info("BLE key of %s unchanged", self.sn)
-            return
-        old_key = self.server_key
+            return False
         self.server_key = new_key
         self.device_reader.oak_device.server_key = new_key
-        if old_key:
-            self._ble_key_pair = (old_key, new_key)
-            self._ble_key_pair_time = now_time
         __LOGGER__.warning("Device %s got a new BLE key, used from the next connection", self.sn)
 
         entry = self._entry
         if entry:
-            all_products = [
-                UserProduct.model_validate(p) if isinstance(p, dict) else p
-                for p in entry.data.get("products", [])
-            ]
-            for device in all_products:
-                if device.sn == self.sn:
-                    device.server_key = new_key
-                    device.server_key_reload_time = now_time
+            # New objects, so that async_update_entry() sees the change and saves it
+            all_products = []
+            for p in entry.data.get("products", []):
+                product = UserProduct.model_validate(p) if isinstance(p, dict) else p
+                if product.sn == self.sn:
+                    product = product.model_copy(
+                        update={"server_key": new_key, "server_key_reload_time": now_time}
+                    )
+                all_products.append(product)
             self._hass.config_entries.async_update_entry(
                 entry,
                 data=dict(entry.data) | {"products": all_products}
             )
+        return True
+
+    def _reload_after_ble_key_failure(self, now_time) -> None:
+        entry = self._entry
+        if entry is None or self._hass is None:
+            return
+        if now_time - _BLE_KEY_RELOAD_TIMES.get(self.sn, 0.0) < 1800:
+            return
+        _BLE_KEY_RELOAD_TIMES[self.sn] = now_time
+        self._ble_fails_since_refresh = None
+        __LOGGER__.warning("Device %s still reports the new BLE key as not valid, reloading the entry", self.sn)
+        self._hass.config_entries.async_schedule_reload(entry.entry_id)
 
     async def read_data_from_ble(
         self,  address = None

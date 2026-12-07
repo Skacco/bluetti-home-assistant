@@ -20,13 +20,17 @@ from .api.bluetti import APPLICATION_PROFILE, apply_gateway_region
 from .api.product_client import ProductClient
 from .api.websocket import StompClient
 from .profile.application_profile import ApplicationProfile
-from .const import DOMAIN, DOWNDIR, DOWNDIR_DATA_KEY, EVENT_BLUETTI_SETUP_OK, ControlMode
+from .const import DOMAIN, DOWNDIR, DOWNDIR_DATA_KEY, EVENT_BLUETTI_SETUP_OK, ControlMode, CONF_GATEWAY_REGION
 from .model.product import UserProduct
 
 # from .localization import LocalizationManager
 
 
 __LOGGER__ = logging.getLogger(__name__)
+
+# Seconds to wait for the cloud when fetching the BLE key; the stored key is
+# kept when the cloud does not answer in time.
+BLE_KEY_FETCH_TIMEOUT = 15
 
 # TODO List the platforms that you want to support.
 # For your initial PR, limit it to 1 platform. Platform.LIGHT,
@@ -57,8 +61,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: BluettiConfigEntry) -> b
     enabled_devices = entry.options.get("devices", [])
     deviceKeyDict = entry.options.get("deviceKeyDict", {})
     all_products_data: list[dict] = entry.data.get("products", [])
+    # Work on copies: entry.data may hold UserProduct objects, and changing them
+    # in place would make async_update_entry() see no change and not save.
     all_products: list[UserProduct] = [
-        UserProduct.model_validate(p) if isinstance(p, dict) else p
+        UserProduct.model_validate(p) if isinstance(p, dict) else p.model_copy()
         for p in all_products_data
     ]
 
@@ -106,11 +112,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: BluettiConfigEntry) -> b
         # ("device key have out of date") and the device then refuses every
         # connection. Keep the stored key if the cloud cannot be reached.
         try:
-            decrypt_info_resp = await product_client.get_decrypt_info(device.sn)
+            async with asyncio.timeout(BLE_KEY_FETCH_TIMEOUT):
+                decrypt_info_resp = await product_client.get_decrypt_info(device.sn)
             new_key = decrypt_info_resp.data.encryptKey
         except Exception as err:
             __LOGGER__.warning("Could not refresh the BLE key of %s: %s", device.sn, err)
             continue
+        # Local diagnostic: short fingerprint of the key (never the key itself)
+        import hashlib
+        _fp = lambda k: hashlib.sha256(k.encode()).hexdigest()[:8] if k else "none"
+        __LOGGER__.warning("[diag] %s BLE key from cloud at setup: %s (stored: %s)",
+                           device.sn, _fp(new_key), _fp(device.server_key))
         if new_key and new_key != device.server_key:
             device.server_key = new_key
             is_update_entry = True
@@ -143,6 +155,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: BluettiConfigEntry) -> b
             cloud_host = oAuth2Session.token["host"]
             config_token.setdefault("host", cloud_host)
             hass.config_entries.async_update_entry(entry, data={**entry.data, "token": config_token})
+
+        # A region chosen in the options applies to the websocket too
+        if entry.options.get(CONF_GATEWAY_REGION):
+            cloud_host = None
 
         # Determine the WebSocket protocol
         endpoint = (cloud_host or APPLICATION_PROFILE.config["server"]["gateway"]).split("://")
@@ -230,9 +246,10 @@ async def async_remove_entry(hass, entry):
     """Handle removal of an entry."""
     await disconnect_ws(hass, entry)
 
-    # remove download file
-    bluetti_devices: BluettiData = hass.data[DOMAIN][entry.entry_id]["bluettiDevices"]
-    await bluetti_devices.remove_download_file(hass)
+    # remove download file (the entry may not be set up in this run, e.g. when
+    # it was disabled, so do not rely on hass.data)
+    base_dir = os.path.join(hass.config.config_dir, f"custom_components/{DOMAIN}/{DOWNDIR}")
+    await hass.async_add_executor_job(BluettiData.remove_download_file_task, None, base_dir)
 
     device_registry = dr.async_get(hass)
     for device in dr.async_entries_for_config_entry(device_registry, entry.entry_id):
