@@ -12,7 +12,7 @@ from .const import (
     DOMAIN, CONF_GATEWAY_REGION, CONF_CUSTOM_GATEWAY, GATEWAY_REGION_GLOBAL, GATEWAY_REGION_CUSTOM, GATEWAY_REGIONS,
 )
 from .oauth import OAuth2FlowHandler
-from .api.bluetti import APPLICATION_PROFILE, apply_gateway_region
+from .api.bluetti import APPLICATION_PROFILE, gateway_for_entry
 
 
 class BluettiConfigFlow(OAuth2FlowHandler, domain=DOMAIN):
@@ -30,8 +30,7 @@ class BluettiConfigFlow(OAuth2FlowHandler, domain=DOMAIN):
         await APPLICATION_PROFILE.load_config(self.hass)
         # On reconfigure, talk to the region chosen for that entry
         entry = self.hass.config_entries.async_get_entry(self.context.get("entry_id", ""))
-        if entry is not None:
-            apply_gateway_region(entry)
+        self._gateway = gateway_for_entry(entry)
         await async_import_client_credential(
             self.hass,
             DOMAIN,

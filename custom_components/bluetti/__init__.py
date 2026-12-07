@@ -16,11 +16,11 @@ from homeassistant.loader import async_get_integration
 
 from .models import BluettiData
 from .oauth import AsyncConfigEntryAuth, AuthTokenRefresh
-from .api.bluetti import APPLICATION_PROFILE, apply_gateway_region
+from .api.bluetti import APPLICATION_PROFILE, gateway_for_entry
 from .api.product_client import ProductClient
 from .api.websocket import StompClient
 from .profile.application_profile import ApplicationProfile
-from .const import DOMAIN, DOWNDIR, DOWNDIR_DATA_KEY, EVENT_BLUETTI_SETUP_OK, ControlMode, CONF_GATEWAY_REGION
+from .const import DOMAIN, DOWNDIR, DOWNDIR_DATA_KEY, EVENT_BLUETTI_SETUP_OK, ControlMode
 from .model.product import UserProduct
 
 # from .localization import LocalizationManager
@@ -47,7 +47,7 @@ type BluettiConfigEntry = ConfigEntry[BluettiData]
 
 async def async_setup_entry(hass: HomeAssistant, entry: BluettiConfigEntry) -> bool:
     await APPLICATION_PROFILE.load_config(hass)
-    apply_gateway_region(entry)
+    gateway = gateway_for_entry(entry)
 
     # global LOCALIZATION_MANAGER
     # LOCALIZATION_MANAGER = LocalizationManager(hass, DOMAIN)
@@ -96,7 +96,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: BluettiConfigEntry) -> b
     access_token = oAuth2Session.token["access_token"]
     # TODO APIs should be invoked only after AccessToken processing succeeds,
     #  prioritizing the host address prefix returned by the cloud.
-    product_client = ProductClient(httpSession, access_token, hass)
+    product_client = ProductClient(httpSession, access_token, hass, gateway)
     # products = await product_client.get_user_products()
     # print(products.data[0].__class__)
     # print(products.data)
@@ -157,8 +157,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: BluettiConfigEntry) -> b
             hass.config_entries.async_update_entry(entry, data={**entry.data, "token": config_token})
 
         # A region chosen in the options applies to the websocket too
-        if entry.options.get(CONF_GATEWAY_REGION):
-            cloud_host = None
+        if gateway:
+            cloud_host = gateway
 
         # Determine the WebSocket protocol
         endpoint = (cloud_host or APPLICATION_PROFILE.config["server"]["gateway"]).split("://")

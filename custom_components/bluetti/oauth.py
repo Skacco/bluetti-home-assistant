@@ -175,7 +175,7 @@ class OAuth2FlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, doma
                         decrypt_info_resp = await self._product_client.get_decrypt_info(product.sn)
                         decrypt_info = decrypt_info_resp.data
                         product.server_key = decrypt_info.encryptKey
-                        product.proto_file_url = APPLICATION_PROFILE.config["server"]["gateway"] + AppPath.DECODE_CENTER_API +'/'+ decrypt_info.protoBufFileUrl
+                        product.proto_file_url = self._product_client.gateway + AppPath.DECODE_CENTER_API +'/'+ decrypt_info.protoBufFileUrl
                         # all device have ble model,but the integration may don't support, so check the device is supported by the cur ble lib version,
                         if not await is_device_support(self.hass,product.model):
                             unsupported_sn.append(product.sn)
@@ -204,7 +204,7 @@ class OAuth2FlowHandler(config_entry_oauth2_flow.AbstractOAuth2FlowHandler, doma
 
         httpSession = async_get_clientsession(self.hass)
         access_token = self._oauth_data['token']['access_token']
-        product_client = ProductClient(httpSession, access_token,self.hass)
+        product_client = ProductClient(httpSession, access_token,self.hass, getattr(self, "_gateway", None))
         products = await product_client.get_user_products()
         # print(products)
         # print(products.data[0].__class__)

@@ -20,17 +20,21 @@ T = TypeVar('T')
 # The application profile
 APPLICATION_PROFILE = ApplicationProfile()
 
-def apply_gateway_region(entry) -> None:
-    """Use the gateway chosen in the options, if any."""
+def gateway_for_entry(entry) -> str | None:
+    """The gateway chosen in the entry's options, or None for the default one.
+
+    Kept per entry (passed to each client) rather than written into the shared
+    APPLICATION_PROFILE, so that entries on different regions do not affect
+    each other.
+    """
     if entry is None:
-        return
+        return None
     region = entry.options.get(CONF_GATEWAY_REGION)
     if region == GATEWAY_REGION_CUSTOM:
         gateway = (entry.options.get(CONF_CUSTOM_GATEWAY) or "").strip().rstrip("/")
     else:
         gateway = GATEWAY_REGIONS.get(region, "")
-    if gateway:
-        APPLICATION_PROFILE.config["server"]["gateway"] = gateway
+    return gateway or None
 
 
 
@@ -50,11 +54,18 @@ class Bluetti(Generic[T]):
             self,
             httpSession: aiohttp.ClientSession,
             accessToken: str | None = None,
-            hass: HomeAssistant | None = None
+            hass: HomeAssistant | None = None,
+            gateway: str | None = None
     ):
         self._httpSession = httpSession
         self._accessToken = accessToken
         self._hass = hass
+        self._gateway = gateway
+
+    @property
+    def gateway(self) -> str:
+        """The entry's gateway, or the one from application.yaml."""
+        return self._gateway or APPLICATION_PROFILE.config["server"]["gateway"]
 
     async def _request(
             self,
@@ -71,7 +82,7 @@ class Bluetti(Generic[T]):
         """
         response = await self._request_with_server(responseType,
                                                    method,
-                                                   APPLICATION_PROFILE.config["server"]["gateway"],
+                                                   self.gateway,
                                                    path,
                                                    params,
                                                    body)
