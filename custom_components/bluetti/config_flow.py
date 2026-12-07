@@ -28,10 +28,10 @@ class BluettiConfigFlow(OAuth2FlowHandler, domain=DOMAIN):
         """Handle the initial step."""
         # 在配置流开始时导入默认的客户端凭据
         await APPLICATION_PROFILE.load_config(self.hass)
-        # On reconfigure, talk to the region already chosen for the entry
-        entries = self.hass.config_entries.async_entries(DOMAIN)
-        if entries:
-            apply_gateway_region(entries[0])
+        # On reconfigure, talk to the region chosen for that entry
+        entry = self.hass.config_entries.async_get_entry(self.context.get("entry_id", ""))
+        if entry is not None:
+            apply_gateway_region(entry)
         await async_import_client_credential(
             self.hass,
             DOMAIN,

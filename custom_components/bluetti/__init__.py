@@ -20,7 +20,7 @@ from .api.bluetti import APPLICATION_PROFILE, apply_gateway_region
 from .api.product_client import ProductClient
 from .api.websocket import StompClient
 from .profile.application_profile import ApplicationProfile
-from .const import DOMAIN, DOWNDIR, DOWNDIR_DATA_KEY, EVENT_BLUETTI_SETUP_OK, ControlMode
+from .const import DOMAIN, DOWNDIR, DOWNDIR_DATA_KEY, EVENT_BLUETTI_SETUP_OK, ControlMode, CONF_GATEWAY_REGION
 from .model.product import UserProduct
 
 # from .localization import LocalizationManager
@@ -135,6 +135,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: BluettiConfigEntry) -> b
             config_token.setdefault("host", cloud_host)
             hass.config_entries.async_update_entry(entry, data={**entry.data, "token": config_token})
 
+        # A region chosen in the options applies to the websocket too
+        if entry.options.get(CONF_GATEWAY_REGION):
+            cloud_host = None
+
         # Determine the WebSocket protocol
         endpoint = (cloud_host or APPLICATION_PROFILE.config["server"]["gateway"]).split("://")
         if endpoint[0] == "https":
@@ -221,9 +225,10 @@ async def async_remove_entry(hass, entry):
     """Handle removal of an entry."""
     await disconnect_ws(hass, entry)
 
-    # remove download file
-    bluetti_devices: BluettiData = hass.data[DOMAIN][entry.entry_id]["bluettiDevices"]
-    await bluetti_devices.remove_download_file(hass)
+    # remove download file (the entry may not be set up in this run, e.g. when
+    # it was disabled, so do not rely on hass.data)
+    base_dir = os.path.join(hass.config.config_dir, f"custom_components/{DOMAIN}/{DOWNDIR}")
+    await hass.async_add_executor_job(BluettiData.remove_download_file_task, None, base_dir)
 
     device_registry = dr.async_get(hass)
     for device in dr.async_entries_for_config_entry(device_registry, entry.entry_id):
