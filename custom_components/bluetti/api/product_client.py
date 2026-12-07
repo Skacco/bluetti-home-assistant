@@ -18,8 +18,8 @@ class ProductClient(Bluetti):
     __LOGGER__ = None
     """The api client logger."""
 
-    def __init__(self, httpSession: aiohttp.ClientSession, accessToken,hass):
-        super().__init__(httpSession, accessToken,hass)
+    def __init__(self, httpSession: aiohttp.ClientSession, accessToken,hass, gateway=None):
+        super().__init__(httpSession, accessToken,hass, gateway)
 
     @property
     def logger(self) -> logging.Logger:
