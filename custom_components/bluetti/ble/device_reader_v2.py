@@ -105,6 +105,9 @@ class DeviceReaderV2:
                                 # encryption handshake never receives the device's packets.
                                 self.has_notifier = False
                                 self._handshake_armed = False
+                                # No command is pending on a new connection: late
+                                # notifications are then logged at debug level.
+                                self.current_command = None
 
                                 # Use a fresh crypt module for every new connection. Reusing
                                 # the previous one lets the device accept a short handshake
@@ -309,22 +312,23 @@ class DeviceReaderV2:
     async def _async_send_command(self, command: OakReadCmd) -> bytes:
         """Send read command and return response"""
         try:
+            # encrypt message
+            length, cmd = self.ble_decoder_module.get_read_cmd_message(command)
+
+            # Some commands (e.g. DsgFullTime on the PR100V2) produce an empty
+            # message. Writing zero bytes fails on ESPHome Bluetooth proxies
+            # ("esp_ble_gattc_write_char failed, status=258"), so skip them,
+            # before a response is expected for them.
+            if not cmd:
+                _LOGGER.debug("Skipping %s: empty command message", command.fn_code)
+                return bytes()
+
             # Prepare to make request
             self.current_command = command
             self._arm_notify_future()
 
             # Make request
             _LOGGER.debug("Requesting %s", command.fn_code)
-
-            # encrypt message
-            length, cmd = self.ble_decoder_module.get_read_cmd_message(command)
-
-            # Some commands (e.g. DsgFullTime on the PR100V2) produce an empty
-            # message. Writing zero bytes fails on ESPHome Bluetooth proxies
-            # ("esp_ble_gattc_write_char failed, status=258"), so skip them.
-            if not cmd:
-                _LOGGER.debug("Skipping %s: empty command message", command.fn_code)
-                return bytes()
 
             logging.debug("send len: " + str(length) + " message: " + cmd.hex())
 
