@@ -28,6 +28,10 @@ from .model.product import UserProduct
 
 __LOGGER__ = logging.getLogger(__name__)
 
+# Seconds to wait for the cloud when fetching the BLE key; the stored key is
+# kept when the cloud does not answer in time.
+BLE_KEY_FETCH_TIMEOUT = 15
+
 # TODO List the platforms that you want to support.
 # For your initial PR, limit it to 1 platform. Platform.LIGHT,
 _PLATFORMS: list[Platform] = [Platform.SENSOR, Platform.SWITCH, Platform.SELECT]
@@ -56,8 +60,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: BluettiConfigEntry) -> b
     enabled_devices = entry.options.get("devices", [])
     deviceKeyDict = entry.options.get("deviceKeyDict", {})
     all_products_data: list[dict] = entry.data.get("products", [])
+    # Work on copies: entry.data may hold UserProduct objects, and changing them
+    # in place would make async_update_entry() see no change and not save.
     all_products: list[UserProduct] = [
-        UserProduct.model_validate(p) if isinstance(p, dict) else p
+        UserProduct.model_validate(p) if isinstance(p, dict) else p.model_copy()
         for p in all_products_data
     ]
 
@@ -105,7 +111,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: BluettiConfigEntry) -> b
         # ("device key have out of date") and the device then refuses every
         # connection. Keep the stored key if the cloud cannot be reached.
         try:
-            decrypt_info_resp = await product_client.get_decrypt_info(device.sn)
+            async with asyncio.timeout(BLE_KEY_FETCH_TIMEOUT):
+                decrypt_info_resp = await product_client.get_decrypt_info(device.sn)
             new_key = decrypt_info_resp.data.encryptKey
         except Exception as err:
             __LOGGER__.warning("Could not refresh the BLE key of %s: %s", device.sn, err)
