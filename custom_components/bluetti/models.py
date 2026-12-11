@@ -22,10 +22,6 @@ WRITE_UUID = "0000ff02-0000-1000-8000-00805f9b34fb"
 # Seconds to wait for the cloud when fetching the BLE key.
 BLE_KEY_FETCH_TIMEOUT = 15
 
-# Last automatic reload per device serial after a BLE key failure; kept at
-# module level so that it survives the reload itself.
-_BLE_KEY_RELOAD_TIMES: dict[str, float] = {}
-
 __LOGGER__ = logging.getLogger(__name__)
 
 manufacturer = "Bluetti"
@@ -354,18 +350,18 @@ class BluettiDevice:
         refuses every connection. Previously the key was only cleared, and only
         while connected (which an expired key prevents), and a manual reload was
         needed to fetch a new one. Now, after a failed read that the BLE lib
-        reports as a key problem:
-
-        1. fetch the key again from the cloud (at most once every 10 minutes)
-           and use it from the next connection;
-        2. if the lib still reports the key as not valid after 3 more failed
-           reads, reload the entry (at most once every 30 minutes). The reload
-           restarts the BLE lib, which is what cleared this state in practice.
+        reports as a key problem, fetch the key again from the cloud once and
+        use it from the next connection. Then keep that key until a read
+        succeeds: every request returns a new key, and the device may accept
+        it only after its next cloud sync (seen: up to about 2 hours), so
+        fetching again would only move the target.
         """
         if self.device_reader is None:
             return
         if data is not None:
-            self._ble_fails_since_refresh = None
+            self._ble_key_refreshed = False
+            return
+        if getattr(self, "_ble_key_refreshed", False):
             return
         try:
             key_ok = await self.device_reader.is_device_key_ok()
@@ -375,18 +371,11 @@ class BluettiDevice:
             return
 
         now_time = time.time()
-        fails_since_refresh = getattr(self, "_ble_fails_since_refresh", None)
-        if fails_since_refresh is not None:
-            self._ble_fails_since_refresh = fails_since_refresh + 1
-            if self._ble_fails_since_refresh >= 3:
-                self._reload_after_ble_key_failure(now_time)
-            return
-
         if now_time - getattr(self, "_ble_key_refresh_time", 0.0) < 600:
             return
         self._ble_key_refresh_time = now_time
         if await self._refresh_ble_key(now_time):
-            self._ble_fails_since_refresh = 0
+            self._ble_key_refreshed = True
 
     async def _refresh_ble_key(self, now_time) -> bool:
         """Fetch the BLE key from the cloud; True when a new key is in use."""
@@ -424,17 +413,6 @@ class BluettiDevice:
                 data=dict(entry.data) | {"products": all_products}
             )
         return True
-
-    def _reload_after_ble_key_failure(self, now_time) -> None:
-        entry = self._entry
-        if entry is None or self._hass is None:
-            return
-        if now_time - _BLE_KEY_RELOAD_TIMES.get(self.sn, 0.0) < 1800:
-            return
-        _BLE_KEY_RELOAD_TIMES[self.sn] = now_time
-        self._ble_fails_since_refresh = None
-        __LOGGER__.warning("Device %s still reports the new BLE key as not valid, reloading the entry", self.sn)
-        self._hass.config_entries.async_schedule_reload(entry.entry_id)
 
     async def read_data_from_ble(
         self,  address = None

@@ -107,9 +107,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: BluettiConfigEntry) -> b
     for device in selected_products:
         if device.control_mode != ControlMode.BLE:
             continue
-        # Always ask the cloud for the current BLE key: a stored key can expire
-        # ("device key have out of date") and the device then refuses every
-        # connection. Keep the stored key if the cloud cannot be reached.
+        # Use the stored key when there is one: every request to the cloud
+        # returns a new key, and the device may accept it only after its next
+        # cloud sync (up to hours). An expired key is refreshed at runtime.
+        if device.server_key:
+            continue
         try:
             async with asyncio.timeout(BLE_KEY_FETCH_TIMEOUT):
                 decrypt_info_resp = await product_client.get_decrypt_info(device.sn)
